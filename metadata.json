@@ -1,0 +1,6 @@
+{
+  "name": "OnceAWeek",
+  "description": "Private Foto- und Video-Gruppen für Freunde und Abenteuer mit Kalender, Alben, Erinnerungen und wechselbaren Themen.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

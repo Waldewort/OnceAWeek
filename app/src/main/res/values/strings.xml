@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">OnceAWeek</string>
+    <string name="notification_channel_reminders_name">Erinnerungen</string>
+    <string name="notification_channel_reminders_desc">Erinnert an Foto- und Video-Tage.</string>
+    <string name="notification_channel_sync_name">Synchronisierung</string>
+    <string name="notification_channel_sync_desc">Hält deine Gruppen aktuell.</string>
+    <string name="notification_channel_approval_name">Anfragen</string>
+    <string name="notification_channel_approval_desc">Neue Beitrittsanfragen.</string>
+    <string name="notification_channel_moments_name">Neue Momente</string>
+    <string name="notification_channel_moments_desc">Benachrichtigt dich sofort, wenn neue Bilder oder Videos ankommen.</string>
+    <string name="content_desc_app_logo">OnceAWeek Symbol</string>
+    <string name="content_desc_onboarding_art">Fotoalbum mit Polaroids</string>
+    <string name="content_desc_back">Zurück</string>
+    <string name="content_desc_close">Schließen</string>
+    <string name="content_desc_add_moment">Moment teilen</string>
+    <string name="content_desc_video_indicator">Video</string>
+</resources>
