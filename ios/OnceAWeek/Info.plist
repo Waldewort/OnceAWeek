@@ -61,8 +61,10 @@
     </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
-        <string>com.aistudio.onceaweek.mpxkqz.sync</string>
+        <string>$(PRODUCT_BUNDLE_IDENTIFIER).sync</string>
     </array>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <key>UIBackgroundModes</key>
     <array>
         <string>fetch</string>

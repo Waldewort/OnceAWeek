@@ -9,7 +9,7 @@ enum SyncSchedule {
     static let intervalMillis: Int64 = Int64(intervalMinutes) * 60_000
     static let activeWindowMillis: Int64 = 25_000
     static let slotsSeconds: [Int] = [0]
-    static let bgTaskIdentifier = "com.aistudio.onceaweek.mpxkqz.sync"
+    static let bgTaskIdentifier = "\(Bundle.main.bundleIdentifier ?? "com.aistudio.onceaweek.mpxkqz").sync"
 
     static func nextSlotEpochMillis(nowMillis: Int64 = DateUtils.nowMillis()) -> Int64 {
         let remainder = nowMillis % intervalMillis

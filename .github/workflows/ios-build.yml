@@ -1,7 +1,17 @@
-name: Build iOS IPA (Unsigned)
+name: Build iOS IPA (Unsigned – AltStore / SideStore / Sideloadly)
 
 on:
   workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Optional: Eigene Bundle-ID"
+        required: false
+        default: "com.aistudio.onceaweek.mpxkqz"
+        type: string
+      build_number:
+        description: "Optional: Build-Nummer"
+        required: false
+        type: string
   push:
     paths:
       - "ios/**"
@@ -23,6 +33,9 @@ jobs:
 
       - name: Unsignierte iOS-App bauen
         working-directory: ios/OnceAWeek
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.aistudio.onceaweek.mpxkqz' }}
+          BUILD_NUM: ${{ inputs.build_number || github.run_number }}
         run: |
           xcodebuild \
             -project OnceAWeek.xcodeproj \
@@ -30,6 +43,8 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -42,6 +57,15 @@ jobs:
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/OnceAWeek.app Payload/
           zip -qry OnceAWeek.ipa Payload
+
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## ⚠️ Hinweis: Diese IPA ist UNSIGNIERT
+
+          Diese Datei funktioniert **NICHT direkt über InstallOnAir** (dort erscheint sonst der Fehler *„Integrität konnte nicht verifiziert werden“*).
+
+          - **Für kostenlose Installation (ohne Apple Developer Account):** Installiere `OnceAWeek.ipa` mit **Sideloadly**, **SideStore** oder **AltStore** (dabei wird sie automatisch mit deiner kostenlosen Apple-ID signiert).
+          - **Für InstallOnAir (OTA-Link im Browser):** Starte stattdessen den Workflow **„Build iOS IPA (Signiert für InstallOnAir)“** und folge `ios/INSTALLONAIR_ANLEITUNG.md`.
+          EOF
 
       - name: OnceAWeek.ipa als Download bereitstellen
         uses: actions/upload-artifact@v4

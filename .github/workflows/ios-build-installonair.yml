@@ -1,0 +1,376 @@
+name: Build iOS IPA (Signiert für InstallOnAir)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Eigene Bundle-ID (leer lassen = automatisch aus dem .mobileprovision-Profil)"
+        required: false
+        type: string
+      marketing_version:
+        description: "App-Version (z. B. 1.0)"
+        required: false
+        default: "1.0"
+        type: string
+      build_number:
+        description: "Build-Nummer (leer lassen = automatisch Run-Nummer)"
+        required: false
+        type: string
+      check_udid:
+        description: "Optional: iPhone-UDID zum Prüfen, ob sie im Profil freigeschaltet ist"
+        required: false
+        type: string
+
+jobs:
+  build-signed-ios:
+    runs-on: macos-latest
+    env:
+      KEYCHAIN_PATH: ${{ runner.temp }}/oaw-signing.keychain-db
+      PROFILE_PATH: ${{ runner.temp }}/oaw-profile.mobileprovision
+      CERT_PATH: ${{ runner.temp }}/oaw-cert.p12
+      DECODED_PLIST: ${{ runner.temp }}/oaw-profile.plist
+      EXPORT_PLIST: ${{ runner.temp }}/ExportOptions.plist
+      IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+      IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+      IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+      IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+      IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+      INPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+      INPUT_VERSION: ${{ inputs.marketing_version }}
+      INPUT_BUILD: ${{ inputs.build_number }}
+      INPUT_CHECK_UDID: ${{ inputs.check_udid }}
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Benötigte GitHub Secrets prüfen
+        run: |
+          MISSING=0
+          if [ -z "$IOS_CERTIFICATE_P12_BASE64" ]; then
+            echo "::error::Secret IOS_CERTIFICATE_P12_BASE64 fehlt!"
+            MISSING=1
+          fi
+          if [ -z "${IOS_CERTIFICATE_PASSWORD+x}" ]; then
+            echo "::error::Secret IOS_CERTIFICATE_PASSWORD fehlt! (Auch bei leerem Passwort Secret anlegen)"
+            MISSING=1
+          fi
+          if [ -z "$IOS_PROVISIONING_PROFILE_BASE64" ]; then
+            echo "::error::Secret IOS_PROVISIONING_PROFILE_BASE64 fehlt!"
+            MISSING=1
+          fi
+          if [ "$MISSING" -eq 1 ]; then
+            cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## ❌ Signierung nicht möglich – Secrets fehlen
+
+          Für eine **InstallOnAir-kompatible IPA** (ohne Fehler „Integrität konnte nicht verifiziert werden“) werden folgende GitHub Secrets unter **Settings → Secrets and variables → Actions** benötigt:
+
+          - `IOS_CERTIFICATE_P12_BASE64` (Apple Distribution `.p12` Zertifikat, Base64-kodiert)
+          - `IOS_CERTIFICATE_PASSWORD` (Passwort der `.p12`-Datei)
+          - `IOS_PROVISIONING_PROFILE_BASE64` (Ad-Hoc `.mobileprovision` mit den iPhone-UDIDs, Base64-kodiert)
+          - `IOS_TEAM_ID` (optional, 10-stellige Apple Team-ID)
+          - `IOS_BUNDLE_ID` (optional, wird sonst automatisch aus dem Profil gelesen)
+
+          📖 Die komplette Schritt-für-Schritt-Anleitung findest du in **`ios/INSTALLONAIR_ANLEITUNG.md`**.
+          EOF
+            exit 1
+          fi
+
+      - name: Zertifikat (.p12) und Provisioning-Profil (.mobileprovision) entschlüsseln & prüfen
+        run: |
+          set -euo pipefail
+
+          # Entfernt versehentliche Zeilenumbrüche / Leerzeichen (typisch bei Windows PowerShell / Copy-Paste)
+          printf '%s' "$IOS_CERTIFICATE_P12_BASE64" | tr -d '\r\n\t ' | base64 --decode > "$CERT_PATH"
+          printf '%s' "$IOS_PROVISIONING_PROFILE_BASE64" | tr -d '\r\n\t ' | base64 --decode > "$PROFILE_PATH"
+
+          if [ ! -s "$CERT_PATH" ]; then
+            echo "::error::IOS_CERTIFICATE_P12_BASE64 ergab eine leere Datei!"
+            exit 1
+          fi
+          if [ ! -s "$PROFILE_PATH" ]; then
+            echo "::error::IOS_PROVISIONING_PROFILE_BASE64 ergab eine leere Datei!"
+            exit 1
+          fi
+
+          # Provisioning-Profil auslesen
+          if ! security cms -D -i "$PROFILE_PATH" > "$DECODED_PLIST" 2>/dev/null; then
+            echo "::error::Die .mobileprovision-Datei konnte nicht gelesen werden. Prüfe IOS_PROVISIONING_PROFILE_BASE64!"
+            exit 1
+          fi
+
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$DECODED_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$DECODED_PLIST")
+          PROFILE_TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$DECODED_PLIST")
+          APP_ID_FULL=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$DECODED_PLIST")
+          EXPIRATION=$(/usr/libexec/PlistBuddy -c "Print :ExpirationDate" "$DECODED_PLIST")
+          GET_TASK_ALLOW=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:get-task-allow" "$DECODED_PLIST" 2>/dev/null || echo "false")
+          PROVISIONS_ALL=$(/usr/libexec/PlistBuddy -c "Print :ProvisionsAllDevices" "$DECODED_PLIST" 2>/dev/null || echo "false")
+          HAS_DEVICES="false"
+          DEVICE_COUNT=0
+          if /usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" "$DECODED_PLIST" >/dev/null 2>&1; then
+            HAS_DEVICES="true"
+            DEVICE_COUNT=$(/usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" "$DECODED_PLIST" | grep -c "^    " || true)
+          fi
+
+          # Bundle-ID bestimmen
+          PROFILE_BUNDLE_ID="${APP_ID_FULL#${PROFILE_TEAM}.}"
+          FINAL_BUNDLE_ID="$PROFILE_BUNDLE_ID"
+          if [ -n "$INPUT_BUNDLE_ID" ]; then
+            FINAL_BUNDLE_ID="$INPUT_BUNDLE_ID"
+          elif [ -n "$IOS_BUNDLE_ID" ]; then
+            FINAL_BUNDLE_ID="$IOS_BUNDLE_ID"
+          fi
+
+          if [[ "$FINAL_BUNDLE_ID" == *"*"* ]]; then
+            echo "::error::Das Profil ist ein Wildcard-Profil ($APP_ID_FULL). Bitte setze IOS_BUNDLE_ID oder den Workflow-Input bundle_id (z. B. com.deinname.onceaweek)!"
+            exit 1
+          fi
+
+          # Team-ID prüfen
+          TEAM_ID="$PROFILE_TEAM"
+          if [ -n "$IOS_TEAM_ID" ] && [ "$IOS_TEAM_ID" != "$PROFILE_TEAM" ]; then
+            echo "::error::Team-ID stimmt nicht überein! Secret IOS_TEAM_ID='$IOS_TEAM_ID', Profil-Team='$PROFILE_TEAM'."
+            exit 1
+          fi
+
+          # Profil-Typ bestimmen (App Store schlägt auf InstallOnAir IMMER fehl!)
+          if [ "$PROVISIONS_ALL" = "true" ]; then
+            EXPORT_METHOD="enterprise"
+            PROFILE_TYPE="Enterprise (In-House)"
+          elif [ "$HAS_DEVICES" = "true" ] && [ "$GET_TASK_ALLOW" = "true" ]; then
+            EXPORT_METHOD="debugging"
+            PROFILE_TYPE="Development (Debugging)"
+          elif [ "$HAS_DEVICES" = "true" ]; then
+            EXPORT_METHOD="release-testing"
+            PROFILE_TYPE="Ad Hoc (Distribution / InstallOnAir)"
+          else
+            echo "::error::Falscher Profiltyp! Das hochgeladene .mobileprovision enthält keine iPhone-UDIDs (wahrscheinlich ein App-Store-Profil). InstallOnAir erfordert zwingend ein Ad-Hoc-Profil!"
+            exit 1
+          fi
+
+          # Optional: Prüfen ob die angegebene UDID im Profil steht
+          UDID_STATUS="Nicht angegeben"
+          if [ -n "$INPUT_CHECK_UDID" ]; then
+            if /usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" "$DECODED_PLIST" 2>/dev/null | grep -iq "$INPUT_CHECK_UDID"; then
+              UDID_STATUS="✅ Im Profil enthalten"
+            elif [ "$PROVISIONS_ALL" = "true" ]; then
+              UDID_STATUS="✅ Enterprise-Profil gilt für alle Geräte"
+            else
+              echo "::error::Die geprüfte UDID '$INPUT_CHECK_UDID' ist NICHT in diesem .mobileprovision enthalten! Auf genau diesem iPhone würde iOS 'Integrität nicht verifiziert' anzeigen."
+              exit 1
+            fi
+          fi
+
+          # Temporären Keychain anlegen und Zertifikat importieren
+          KEYCHAIN_PASS="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          # Gültiges Zertifikat finden & gegen DeveloperCertificates im Profil abgleichen
+          SIGNING_HASH=""
+          SIGNING_NAME=""
+          PROF_CERT_HASHES=$(/usr/bin/python3 - <<'PY' "$DECODED_PLIST"
+          import plistlib, hashlib, sys
+          with open(sys.argv[1], 'rb') as f:
+              data = plistlib.load(f)
+          for cert in data.get('DeveloperCertificates', []):
+              print(hashlib.sha1(cert).hexdigest().upper())
+          PY
+          )
+
+          while IFS= read -r line; do
+            HASH=$(echo "$line" | awk '{print $2}' | tr '[:lower:]' '[:upper:]')
+            NAME=$(echo "$line" | sed -E 's/.*"([^"]+)".*/\1/')
+            if echo "$PROF_CERT_HASHES" | grep -qx "$HASH"; then
+              SIGNING_HASH="$HASH"
+              SIGNING_NAME="$NAME"
+              break
+            fi
+          done < <(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -E '^[[:space:]]*[0-9]+\)')
+
+          if [ -z "$SIGNING_HASH" ]; then
+            echo "::error::Das .p12-Zertifikat passt NICHT zum hochgeladenen .mobileprovision-Profil (oder ist abgelaufen/widerrufen)!"
+            echo "Verfügbare Identitäten im Keychain:"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
+            exit 1
+          fi
+
+          # Profil in Xcode's Provisioning-Ordner installieren
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          # Ablaufdatum des Profils prüfen
+          PROFILE_EXPIRED=$(/usr/bin/python3 - <<'PY' "$DECODED_PLIST"
+          import plistlib, datetime, sys
+          with open(sys.argv[1], 'rb') as f:
+              data = plistlib.load(f)
+          exp = data['ExpirationDate']
+          now = datetime.datetime.now(datetime.timezone.utc)
+          if exp.tzinfo is None:
+              exp = exp.replace(tzinfo=datetime.timezone.utc)
+          print("YES" if exp < now else "NO")
+          PY
+          )
+          if [ "$PROFILE_EXPIRED" = "YES" ]; then
+            echo "::error::Das Provisioning-Profil ist abgelaufen ($EXPIRATION)! Erstelle im Apple Developer Portal ein neues."
+            exit 1
+          fi
+
+          # Build-Version ermitteln
+          MARKETING_VER="${INPUT_VERSION:-1.0}"
+          BUILD_NUM="${INPUT_BUILD:-$GITHUB_RUN_NUMBER}"
+
+          echo "PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
+          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+          echo "PROFILE_TYPE=$PROFILE_TYPE" >> "$GITHUB_ENV"
+          echo "EXPORT_METHOD=$EXPORT_METHOD" >> "$GITHUB_ENV"
+          echo "TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
+          echo "FINAL_BUNDLE_ID=$FINAL_BUNDLE_ID" >> "$GITHUB_ENV"
+          echo "SIGNING_HASH=$SIGNING_HASH" >> "$GITHUB_ENV"
+          echo "SIGNING_NAME=$SIGNING_NAME" >> "$GITHUB_ENV"
+          echo "DEVICE_COUNT=$DEVICE_COUNT" >> "$GITHUB_ENV"
+          echo "EXPIRATION=$EXPIRATION" >> "$GITHUB_ENV"
+          echo "UDID_STATUS=$UDID_STATUS" >> "$GITHUB_ENV"
+          echo "MARKETING_VER=$MARKETING_VER" >> "$GITHUB_ENV"
+          echo "BUILD_NUM=$BUILD_NUM" >> "$GITHUB_ENV"
+
+          echo "Geprüft: $PROFILE_TYPE | Bundle-ID: $FINAL_BUNDLE_ID | Team: $TEAM_ID | Geräte: $DEVICE_COUNT | Zertifikat: $SIGNING_NAME"
+
+      - name: XcodeGen installieren
+        run: brew install xcodegen
+
+      - name: Xcode-Projekt erzeugen
+        working-directory: ios/OnceAWeek
+        run: xcodegen generate
+
+      - name: ExportOptions.plist generieren
+        run: |
+          cat > "$EXPORT_PLIST" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>${SIGNING_HASH}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${FINAL_BUNDLE_ID}</key>
+              <string>${PROFILE_UUID}</string>
+            </dict>
+            <key>compileBitcode</key>
+            <false/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>destination</key>
+            <string>export</string>
+            <key>thinning</key>
+            <string>&lt;none&gt;</string>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Archiv erstellen (xcodebuild archive)
+        working-directory: ios/OnceAWeek
+        run: |
+          xcodebuild archive \
+            -project OnceAWeek.xcodeproj \
+            -scheme OnceAWeek \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/OnceAWeek.xcarchive \
+            PRODUCT_BUNDLE_IDENTIFIER="$FINAL_BUNDLE_ID" \
+            MARKETING_VERSION="$MARKETING_VER" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$SIGNING_HASH" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN_PATH"
+
+      - name: Signierte IPA exportieren
+        working-directory: ios/OnceAWeek
+        run: |
+          rm -rf build/export OnceAWeek.ipa
+          if ! xcodebuild -exportArchive \
+            -archivePath build/OnceAWeek.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist "$EXPORT_PLIST"; then
+            # Fallback für ältere Xcode-Versionen (ad-hoc statt release-testing)
+            if [ "$EXPORT_METHOD" = "release-testing" ]; then
+              echo "Versuche Fallback auf method=ad-hoc..."
+              sed -i '' 's/<string>release-testing<\/string>/<string>ad-hoc<\/string>/' "$EXPORT_PLIST"
+              xcodebuild -exportArchive \
+                -archivePath build/OnceAWeek.xcarchive \
+                -exportPath build/export \
+                -exportOptionsPlist "$EXPORT_PLIST"
+            else
+              exit 1
+            fi
+          fi
+          mv build/export/OnceAWeek.ipa OnceAWeek.ipa
+
+      - name: Signatur & InstallOnAir-Kompatibilität prüfen
+        working-directory: ios/OnceAWeek
+        run: |
+          set -euo pipefail
+          rm -rf build/verify
+          mkdir -p build/verify
+          unzip -q OnceAWeek.ipa -d build/verify
+
+          APP_DIR="build/verify/Payload/OnceAWeek.app"
+          if [ ! -f "$APP_DIR/embedded.mobileprovision" ]; then
+            echo "::error::embedded.mobileprovision fehlt in der IPA!"
+            exit 1
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+          codesign -dvvv "$APP_DIR" 2>&1 | head -n 25
+
+          security cms -D -i "$APP_DIR/embedded.mobileprovision" > build/verify/embedded.plist
+          UDID_LIST=$(/usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" build/verify/embedded.plist 2>/dev/null | sed '1d;$d' | sed 's/^[[:space:]]*/- `/' | sed 's/$/`/' || echo "- (Alle Geräte / Enterprise)")
+
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## ✅ Signierte OnceAWeek.ipa fertig für InstallOnAir!
+
+          | Eigenschaft | Wert |
+          | --- | --- |
+          | **Profil-Typ** | ${PROFILE_TYPE} |
+          | **Profil-Name** | \`${PROFILE_NAME}\` |
+          | **Bundle-ID** | \`${FINAL_BUNDLE_ID}\` |
+          | **Version / Build** | \`${MARKETING_VER} (${BUILD_NUM})\` |
+          | **Team-ID** | \`${TEAM_ID}\` |
+          | **Zertifikat** | \`${SIGNING_NAME}\` |
+          | **Gültig bis** | \`${EXPIRATION}\` |
+          | **Signaturprüfung** | ✅ \`codesign --verify --deep --strict\` bestanden |
+          | **Geprüfte UDID** | ${UDID_STATUS} |
+
+          ### Freigeschaltete Geräte (${DEVICE_COUNT})
+          ${UDID_LIST}
+
+          > **Wichtig:** Lade die Datei **`OnceAWeek.ipa`** auf [installonair.com](https://www.installonair.com/) hoch und öffne den Link auf dem iPhone **direkt in Safari** (nicht im WhatsApp-/Mail-Browser!). Stelle sicher, dass dein iPhone oben in der Liste steht und unter **Einstellungen → Datenschutz & Sicherheit → Entwicklermodus** aktiviert ist (iOS 16+).
+          EOF
+
+      - name: OnceAWeek.ipa (InstallOnAir) als Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnceAWeek-iOS-InstallOnAir-IPA
+          path: ios/OnceAWeek/OnceAWeek.ipa
+          retention-days: 30
+
+      - name: Temporären Keychain & Schlüssel löschen
+        if: always()
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          rm -f "$CERT_PATH" "$PROFILE_PATH" "$DECODED_PLIST" "$EXPORT_PLIST"
+          rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID:-none}.mobileprovision" 2>/dev/null || true
